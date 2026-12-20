@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">حافظ الأرقام</string>
+    <string name="app_name">Halabi Numbers</string>
     <string name="title">حفظ الأرقام إلى جهات الاتصال</string>
     <string name="description">احفظ أرقام الهاتف المتاحة في جهات اتصال جهازك بأسماء تبدأ بـ Car -.</string>
     <string name="whatsapp_note">لا يستطيع التطبيق تمييز مستخدمي واتساب أو قراءة قائمة واتساب الخاصة؛ تتم معالجة الأرقام الموجودة في جهات اتصال الهاتف فقط.</string>
