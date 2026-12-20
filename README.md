@@ -1,2 +1,18 @@
-# whatsapp-contacts-saver
-Arabic Android contact saver with a debug APK built by GitHub Actions
+# WhatsApp Contacts Saver
+
+تطبيق أندرويد مجاني بواجهة عربية لحفظ أرقام جهات الاتصال المتاحة على الهاتف كجهات اتصال جديدة تبدأ أسماؤها بـ `Car -`.
+
+يتطلب التطبيق إذن قراءة جهات الاتصال وكتابتها. لا يستطيع تطبيق أندرويد الوصول إلى قائمة واتساب الخاصة أو تمييز مستخدمي واتساب؛ لذلك يعالج التطبيق الأرقام الموجودة في دفتر جهات اتصال الهاتف فقط. الأرقام التي حُفظت مسبقاً بالبادئة `Car -` لا تُكرر.
+
+## المتطلبات
+
+- minSdk 21
+- targetSdk 33
+- compileSdk 33
+- APK يدعم أجهزة `arm64-v8a` و`armeabi-v7a` (لا يتضمن التطبيق مكتبات أصلية)
+
+## البناء
+
+شغّل `./gradlew assembleDebug`. ينتج ملف APK في `app/build/outputs/apk/debug/app-debug.apk`.
+
+يُبنى APK تلقائياً مع GitHub Actions عند الدفع إلى `main` أو عبر تشغيل سير العمل يدوياً. تُرفق نسخة `app-debug.apk` كأثر بناء لمدة 30 يوماً.

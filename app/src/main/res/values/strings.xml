@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">حافظ الأرقام</string>
+    <string name="title">حفظ الأرقام إلى جهات الاتصال</string>
+    <string name="description">احفظ أرقام الهاتف المتاحة في جهات اتصال جهازك بأسماء تبدأ بـ Car -.</string>
+    <string name="whatsapp_note">لا يستطيع التطبيق تمييز مستخدمي واتساب أو قراءة قائمة واتساب الخاصة؛ تتم معالجة الأرقام الموجودة في جهات اتصال الهاتف فقط.</string>
+    <string name="start_button">ابدأ الحفظ</string>
+    <string name="ready_status">اضغط للبدء. لن تُكرر الأرقام المحفوظة مسبقاً.</string>
+    <string name="scanning_status">جارٍ فحص جهات الاتصال وحفظ الأرقام…</string>
+    <string name="saved_count">تم حفظ %1$d جهة اتصال جديدة</string>
+    <string name="permission_denied">يلزم السماح بقراءة جهات الاتصال وكتابتها لإتمام الحفظ.</string>
+    <string name="save_failed">تعذر إكمال الحفظ. تحقق من صلاحيات جهات الاتصال ثم حاول مرة أخرى.</string>
+    <string name="partial_failure">تم حفظ %1$d جهة اتصال، لكن تعذر إكمال بقية الأرقام.</string>
+    <string name="empty_result">لم يتم العثور على أرقام جديدة لحفظها.</string>
+</resources>
