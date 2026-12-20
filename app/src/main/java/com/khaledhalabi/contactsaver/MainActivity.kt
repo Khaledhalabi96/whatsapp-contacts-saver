@@ -234,7 +234,7 @@ class MainActivity : Activity() {
         }
         val field = EditText(this).apply {
             hint = "64 رمزاً سداسيّاً عشرياً"
-            hintTextColor = MUTED
+            setHintTextColor(MUTED)
             setTextColor(WHITE)
             textSize = 16f
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -526,7 +526,7 @@ class MainActivity : Activity() {
 
         searchInput = EditText(this).apply {
             hint = "بحث في الأرقام"
-            hintTextColor = MUTED
+            setHintTextColor(MUTED)
             setTextColor(WHITE)
             textSize = 15f
             inputType = InputType.TYPE_CLASS_TEXT
