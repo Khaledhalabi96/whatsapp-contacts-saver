@@ -24,101 +24,118 @@ internal object DatabaseExtractor {
         try {
             val tables = query(database, "SELECT name FROM sqlite_master WHERE type='table'")
                 .mapNotNull { it["name"]?.toString() }
-            val ownJids = HashSet<String>()
+
+            // FIX: modern WhatsApp does not store the JID text in the chat
+            // table. It stores jid_row_id, and the real JID lives in the
+            // "jid" table. The old code only looked for "@s.whatsapp.net"
+            // text, found nothing, and returned 0.
+            val jidById = HashMap<Long, String>()
+            if (tables.any { it.equals("jid", true) }) {
+                forEachRow(database, "jid", cancelled) { row ->
+                    val id = longValue(row, "_id") ?: longValue(row, "id") ?: return@forEachRow
+                    val raw = textValue(row, "raw_string")
+                    val user = textValue(row, "user")
+                    val server = textValue(row, "server")
+                    val jid = when {
+                        !raw.isNullOrBlank() && raw.contains('@') -> raw.lowercase(Locale.ROOT)
+                        !user.isNullOrBlank() && !server.isNullOrBlank() ->
+                            "${user.substringBefore(':')}@$server".lowercase(Locale.ROOT)
+                        else -> null
+                    }
+                    if (jid != null) jidById[id] = jid
+                }
+            }
+            progress(55)
+
+            // LID -> phone mapping, if any table carries both
+            val lidToPhone = HashMap<String, String>()
+            for (table in tables) {
+                val name = table.lowercase(Locale.ROOT)
+                if (!name.contains("lid")) continue
+                runCatching {
+                    forEachRow(database, table, cancelled) { row ->
+                        val jids = resolveJids(row, jidById)
+                        val lid = jids.firstOrNull { it.endsWith("@lid") }
+                        val phone = jids.firstOrNull {
+                            it.endsWith("@s.whatsapp.net") || it.endsWith("@c.us")
+                        }
+                        if (lid != null && phone != null) lidToPhone[lid] = phone
+                    }
+                }
+            }
+
+            fun toNumber(jid: String): String? {
+                val resolved = if (jid.endsWith("@lid")) lidToPhone[jid] ?: return null else jid
+                return numberFromJid(resolved)
+            }
+
             val chats = LinkedHashMap<Long, String>()
             val chatNames = LinkedHashMap<String, String>()
-
-            for ((tableIndex, table) in tables.withIndex()) {
-                checkCancelled(cancelled)
-                val columns = columns(database, table)
-                val inspectIdentity = columns.any { isOwnFlagColumn(it) || isSelfIdentityColumn(it) } ||
-                    table.equals("chat", true) || table.equals("chats", true)
-                if (inspectIdentity) {
-                    forEachRow(database, table, cancelled) { row ->
-                        if (isOwnRow(row)) {
-                            row.forEach { (column, value) ->
-                                if (isJidColumn(column)) ownJids.addAll(extractJids(value))
-                            }
-                        }
-                        progress(50 + ((tableIndex + 1) * 45 / tables.size.coerceAtLeast(1)))
-                        row.forEach { (column, value) ->
-                            if (isSelfIdentityColumn(column)) {
-                                val jid = normalizeJid(value?.toString())
-                                if (jid != null) ownJids.add(jid)
-                                else value?.toString()?.filter(Char::isDigit)
-                                    ?.takeIf { it.length in 8..15 && !it.startsWith('0') }
-                                    ?.let { ownJids.add("$it@s.whatsapp.net") }
-                            }
-                        }
-                        if (table.equals("chat", true) || table.equals("chats", true)) {
-                            val jid = findJids(row).firstOrNull()
-                            val id = row.entries.firstOrNull {
-                                it.key.equals("_id", true) || it.key.equals("id", true)
-                            }?.value?.toString()?.toLongOrNull()
-                            if (jid != null) {
-                                row.entries.firstOrNull {
-                                    it.key.contains("subject", true) || it.key.contains("name", true)
-                                }?.value?.toString()?.takeIf(String::isNotBlank)?.let { chatNames[jid] = it }
-                                if (id != null) chats[id] = jid
-                            }
-                        }
-                    }
-                }
-            }
-
             val chatNumbers = LinkedHashSet<String>()
-            if (mode == Mode.ALL || mode == Mode.CHATS) {
-                val chatTables = tables.filter {
-                    it.equals("chat", true) || it.equals("chats", true)
-                }.ifEmpty {
-                    tables.filter { it.contains("message", true) }
-                }
-                chatTables.forEach { table ->
-                    checkCancelled(cancelled)
-                    forEachRow(database, table, cancelled) { row ->
-                        val isMe = isOwnRow(row)
-                        if (!isMe) findJids(row)
-                            .filter { it.endsWith("@s.whatsapp.net") || it.endsWith("@c.us") }
-                            .filterNot { it in ownJids }
-                            .forEach { jid -> numberFromJid(jid)?.let(chatNumbers::add) }
+
+            val chatTable = tables.firstOrNull { it.equals("chat", true) }
+                ?: tables.firstOrNull { it.equals("chats", true) }
+            if (chatTable != null) {
+                forEachRow(database, chatTable, cancelled) { row ->
+                    val id = longValue(row, "_id") ?: longValue(row, "id")
+                    val jid = resolveJids(row, jidById).firstOrNull() ?: return@forEachRow
+                    if (id != null) chats[id] = jid
+                    textValue(row, "subject")?.takeIf(String::isNotBlank)
+                        ?.let { chatNames[jid] = it }
+                    if (mode == Mode.ALL || mode == Mode.CHATS) {
+                        toNumber(jid)?.let(chatNumbers::add)
                     }
                 }
             }
+            progress(70)
+
+            // Fallback: if chat table gave nothing, scan message-like tables
+            if ((mode == Mode.ALL || mode == Mode.CHATS) && chatNumbers.isEmpty()) {
+                tables.filter { it.contains("message", true) || it.contains("chat", true) }
+                    .forEach { table ->
+                        runCatching {
+                            forEachRow(database, table, cancelled) { row ->
+                                if (isOwnRow(row)) return@forEachRow
+                                resolveJids(row, jidById).forEach { jid ->
+                                    toNumber(jid)?.let(chatNumbers::add)
+                                }
+                                longValue(row, "chat_row_id")?.let { chats[it] }
+                                    ?.let { jid -> toNumber(jid)?.let(chatNumbers::add) }
+                            }
+                        }
+                    }
+            }
+            progress(80)
 
             val groups = LinkedHashMap<String, MutableSet<String>>()
             if (mode == Mode.ALL || mode == Mode.GROUPS) {
-                val groupTables = tables.filter {
-                    it.contains("group_participant", true) ||
-                        it.contains("group_member", true) ||
-                        it.contains("participant", true)
-                }
-                groupTables.forEach { table ->
-                    checkCancelled(cancelled)
-                    forEachRow(database, table, cancelled) { row ->
-                        val groupJid = row.entries.firstOrNull {
-                            it.key.contains("group", true) || it.key.equals("gjid", true)
-                        }?.value?.toString()?.let(::normalizeJid)
-                            ?: row.values.mapNotNull { normalizeJid(it?.toString()) }
-                                .firstOrNull { it.endsWith("@g.us") }
-                        val participants = row.entries.filter {
-                            it.key.contains("participant", true) ||
-                                it.key.contains("member", true) ||
-                                it.key.equals("jid", true)
-                        }.flatMap { extractJids(it.value) }
-                        if (groupJid != null && groupJid.endsWith("@g.us")) {
+                tables.filter {
+                    val n = it.lowercase(Locale.ROOT)
+                    n.contains("group_participant") || n.contains("group_member") ||
+                        n == "participants" || n.contains("participant_user")
+                }.forEach { table ->
+                    runCatching {
+                        forEachRow(database, table, cancelled) { row ->
+                            val all = resolveJids(row, jidById)
+                            val groupJid = all.firstOrNull { it.endsWith("@g.us") }
+                                ?: return@forEachRow
                             val name = chatNames[groupJid] ?: groupJid
                             val target = groups.getOrPut(name) { LinkedHashSet() }
-                            participants.filterNot { it in ownJids }
-                                .mapNotNull(::numberFromJid)
+                            all.filter { it != groupJid }
+                                .mapNotNull { toNumber(it) }
                                 .forEach(target::add)
                         }
                     }
                 }
             }
+            progress(90)
 
-            val labels = if (mode == Mode.LABELS) extractLabels(database, tables, chats, ownJids, cancelled)
-                else emptyMap()
+            val labels = if (mode == Mode.LABELS) {
+                extractLabels(database, tables, chats, jidById, cancelled, ::toNumber)
+            } else emptyMap()
+
             val groupResults = groups.mapValues { it.value.toSet() }
+                .filterValues { it.isNotEmpty() }
             val all = when (mode) {
                 Mode.CHATS -> chatNumbers
                 Mode.GROUPS -> groupResults.values.flatten().toCollection(LinkedHashSet())
@@ -128,6 +145,7 @@ internal object DatabaseExtractor {
                     groupResults.values.forEach(::addAll)
                 }
             }
+            progress(95)
             return Result(all, groupResults, labels)
         } finally {
             database.close()
@@ -138,66 +156,70 @@ internal object DatabaseExtractor {
         database: SQLiteDatabase,
         tables: List<String>,
         chats: Map<Long, String>,
-        ownJids: Set<String>,
-        cancelled: () -> Boolean
+        jidById: Map<Long, String>,
+        cancelled: () -> Boolean,
+        toNumber: (String) -> String?
     ): Map<String, Set<String>> {
         val labelTables = tables.filter { it.contains("label", true) }
         val labelNames = HashMap<String, String>()
         labelTables.filterNot { it.contains("_message", true) || it.contains("_chat", true) }
             .forEach { table ->
-                forEachRow(database, table, cancelled) { row ->
-                    val id = row.entries.firstOrNull {
-                        it.key.equals("_id", true) || it.key.equals("label_id", true)
-                    }?.value?.toString()
-                    val name = row.entries.firstOrNull {
-                        it.key.equals("name", true) || it.key.contains("label_name", true)
-                    }?.value?.toString()?.takeIf(String::isNotBlank)
-                    if (id != null && name != null) labelNames[id] = name
+                runCatching {
+                    forEachRow(database, table, cancelled) { row ->
+                        val id = (longValue(row, "_id") ?: longValue(row, "label_id"))?.toString()
+                        val name = textValue(row, "name") ?: textValue(row, "label_name")
+                        if (id != null && !name.isNullOrBlank()) labelNames[id] = name
+                    }
                 }
             }
-        val messageJids = HashMap<Long, String>()
-        tables.filter { it.contains("message", true) }.forEach { table ->
-            forEachRow(database, table, cancelled) { row ->
-                val id = row.entries.firstOrNull {
-                    it.key.equals("_id", true) || it.key.equals("id", true)
-                }?.value?.toString()?.toLongOrNull()
-                val jid = findJids(row).firstOrNull()
-                if (id != null && jid != null) messageJids[id] = jid
-            }
-        }
         val result = LinkedHashMap<String, MutableSet<String>>()
         for (table in labelTables) {
-            checkCancelled(cancelled)
-            forEachRow(database, table, cancelled) { row ->
-                val directName = row.entries.firstOrNull {
-                    it.key.equals("name", true) || it.key.contains("label_name", true)
-                }?.value?.toString()?.takeIf(String::isNotBlank)
-                val labelId = row.entries.firstOrNull {
-                    it.key.equals("label_id", true) || it.key.equals("label_row_id", true)
-                }?.value?.toString()
-                val labelName = directName ?: labelId?.let(labelNames::get) ?: table
-                val values = row.entries.filter { isJidColumn(it.key) }
-                    .flatMap { extractJids(it.value) }
-                    .toMutableSet()
-                if (values.isEmpty()) {
-                    val chatId = row.entries.firstOrNull {
-                        it.key.equals("chat_row_id", true) || it.key.equals("chat_id", true)
-                    }?.value?.toString()?.toLongOrNull()
-                    chatId?.let(chats::get)?.let(values::add)
+            runCatching {
+                forEachRow(database, table, cancelled) { row ->
+                    val labelId = (longValue(row, "label_id")
+                        ?: longValue(row, "label_row_id"))?.toString()
+                    val labelName = textValue(row, "name")?.takeIf(String::isNotBlank)
+                        ?: labelId?.let(labelNames::get) ?: table
+                    val jids = resolveJids(row, jidById).toMutableSet()
+                    longValue(row, "chat_row_id")?.let { chats[it] }?.let(jids::add)
+                    longValue(row, "chat_id")?.let { chats[it] }?.let(jids::add)
+                    jids.mapNotNull(toNumber)
+                        .forEach { result.getOrPut(labelName) { LinkedHashSet() }.add(it) }
                 }
-                if (values.isEmpty()) {
-                    val messageId = row.entries.firstOrNull {
-                        it.key.equals("message_row_id", true) || it.key.equals("message_id", true)
-                    }?.value?.toString()?.toLongOrNull()
-                    messageId?.let(messageJids::get)?.let(values::add)
-                }
-                values.filterNot { it in ownJids }
-                    .mapNotNull(::numberFromJid)
-                    .forEach { result.getOrPut(labelName) { LinkedHashSet() }.add(it) }
             }
         }
         return result.filterValues { it.isNotEmpty() }.mapValues { it.value.toSet() }
     }
+
+    // Resolve every JID in a row: text JIDs, and *_jid_row_id references
+    // into the jid table.
+    private fun resolveJids(row: Map<String, Any?>, jidById: Map<Long, String>): List<String> {
+        val result = LinkedHashSet<String>()
+        for ((column, value) in row) {
+            val name = column.lowercase(Locale.ROOT)
+            when {
+                name.endsWith("jid_row_id") || name == "jid_id" || name == "raw_jid_row_id" -> {
+                    val id = (value as? Number)?.toLong()
+                        ?: value?.toString()?.toLongOrNull()
+                    if (id != null) jidById[id]?.let(result::add)
+                }
+                name.contains("jid") || name.contains("participant") ||
+                    name.contains("member") || name.contains("phone") -> {
+                    val text = value?.toString() ?: continue
+                    JID.findAll(text).forEach { result.add(it.value.lowercase(Locale.ROOT)) }
+                }
+            }
+        }
+        return result.toList()
+    }
+
+    private fun longValue(row: Map<String, Any?>, column: String): Long? {
+        val value = row.entries.firstOrNull { it.key.equals(column, true) }?.value ?: return null
+        return (value as? Number)?.toLong() ?: value.toString().toLongOrNull()
+    }
+
+    private fun textValue(row: Map<String, Any?>, column: String): String? =
+        row.entries.firstOrNull { it.key.equals(column, true) }?.value?.toString()
 
     private fun query(database: SQLiteDatabase, sql: String): List<Map<String, Any?>> {
         val results = ArrayList<Map<String, Any?>>()
@@ -205,15 +227,6 @@ internal object DatabaseExtractor {
             while (cursor.moveToNext()) results.add(readRow(cursor))
         }
         return results
-    }
-
-    private fun columns(database: SQLiteDatabase, table: String): List<String> {
-        val safeTable = table.replace("\"", "\"\"")
-        val result = ArrayList<String>()
-        database.rawQuery("PRAGMA table_info(\"$safeTable\")", null).use { cursor ->
-            while (cursor.moveToNext()) result.add(cursor.getString(cursor.getColumnIndexOrThrow("name")))
-        }
-        return result
     }
 
     private fun forEachRow(
@@ -238,32 +251,11 @@ internal object DatabaseExtractor {
                 Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(index)
                 Cursor.FIELD_TYPE_FLOAT -> cursor.getDouble(index)
                 Cursor.FIELD_TYPE_STRING -> cursor.getString(index)
-                Cursor.FIELD_TYPE_BLOB -> null
                 else -> null
             }
             row[cursor.getColumnName(index)] = value
         }
         return row
-    }
-
-    private fun findJids(row: Map<String, Any?>): List<String> =
-        row.entries.filter { isJidColumn(it.key) }
-            .flatMap { extractJids(it.value) }
-
-    private fun isJidColumn(column: String): Boolean {
-        val name = column.lowercase(Locale.ROOT)
-        return name.contains("jid") || name.contains("phone") || name.contains("number") ||
-            name.contains("participant") || name.contains("member")
-    }
-
-    private fun extractJids(value: Any?): List<String> {
-        val text = value?.toString() ?: return emptyList()
-        return JID.findAll(text).mapNotNull { normalizeJid(it.value) }.toList()
-    }
-
-    private fun normalizeJid(value: String?): String? {
-        val text = value?.trim()?.lowercase(Locale.ROOT) ?: return null
-        return JID.find(text)?.value
     }
 
     private fun numberFromJid(jid: String): String? {
@@ -278,16 +270,6 @@ internal object DatabaseExtractor {
         val column = key.lowercase(Locale.ROOT)
         (column.contains("is_me") || column == "isme" || column == "is_self") &&
             (value == 1L || value == "1" || value.toString().equals("true", true))
-    }
-
-    private fun isOwnFlagColumn(column: String): Boolean {
-        val name = column.lowercase(Locale.ROOT)
-        return name.contains("is_me") || name == "isme" || name == "is_self"
-    }
-
-    private fun isSelfIdentityColumn(column: String): Boolean {
-        val name = column.lowercase(Locale.ROOT)
-        return name in setOf("my_jid", "self_jid", "me_jid", "my_phone", "phone_number", "my_number")
     }
 
     private fun checkCancelled(cancelled: () -> Boolean) {
