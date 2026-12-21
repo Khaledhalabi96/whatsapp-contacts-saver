@@ -6,12 +6,10 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
 import java.io.RandomAccessFile
-import java.io.SequenceInputStream
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.InflaterInputStream
 import javax.crypto.Cipher
-import javax.crypto.CipherInputStream
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
@@ -167,10 +165,9 @@ internal object BackupCrypto {
         }
     }
 
-    // FIX: the old version called inflater.setInput() for every decrypted chunk.
-    // Any bytes the inflater had not consumed yet were thrown away, so the zlib
-    // stream broke in the middle and threw "بيانات النسخة المضغوطة تالفة".
-    // InflaterInputStream keeps the leftover bytes correctly.
+    // FIX v2: CipherInputStream with AES/GCM hangs on Android at the
+    // final tag check (stuck at 44%). Decrypt to a temp file first with
+    // cipher.update/doFinal, then inflate that temp file.
     private fun decryptPayload(
         encrypted: File,
         header: Header,
@@ -209,60 +206,69 @@ internal object BackupCrypto {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, header.iv))
 
-        val cipherTextLength = tagStart - header.dataStart
-        val body = LimitedInputStream(FileInputStream(encrypted).apply {
-            var skipped = 0L
-            while (skipped < header.dataStart) {
-                val s = skip(header.dataStart - skipped)
-                if (s <= 0) break
-                skipped += s
-            }
-        }, cipherTextLength)
-        val cipherStream = CipherInputStream(
-            SequenceInputStream(body, tag.inputStream()),
-            cipher
-        )
-
-        // Peek at the first bytes to decide zlib vs plain SQLite,
-        // without losing them: push them back in front of the stream.
-        val prefix = ByteArray(16)
-        var prefixCount = 0
-        while (prefixCount < prefix.size) {
-            val count = cipherStream.read(prefix, prefixCount, prefix.size - prefixCount)
-            if (count < 0) break
-            prefixCount += count
-        }
-        if (prefixCount < 2) error("تعذر قراءة البيانات المفكوكة.")
-        val isZlib = prefix[0] == 0x78.toByte() &&
-            ((((prefix[0].toInt() and 0xff) shl 8) or (prefix[1].toInt() and 0xff)) % 31 == 0)
-        val isSqlite = prefixCount >= SQLITE_HEADER.size &&
-            prefix.copyOf(SQLITE_HEADER.size).contentEquals(SQLITE_HEADER)
-        if (!isZlib && !isSqlite) {
-            error("المفتاح غير صحيح أو الملف ليس نسخة WhatsApp مدعومة.")
-        }
-
-        val plainStream: InputStream = SequenceInputStream(
-            prefix.copyOf(prefixCount).inputStream(),
-            cipherStream
-        )
-        val source: InputStream = if (isZlib) InflaterInputStream(plainStream) else plainStream
-
-        var plainSize = 0L
-        val sqliteHeader = ByteArray(SQLITE_HEADER.size)
-        var sqliteHeaderCount = 0
+        val compressed = File(output.parentFile, output.name + ".zlib")
         try {
+            // Stage 1: decrypt only
+            RandomAccessFile(encrypted, "r").use { input ->
+                compressed.outputStream().buffered().use { stream ->
+                    input.seek(header.dataStart)
+                    var position = header.dataStart
+                    val buffer = ByteArray(64 * 1024)
+                    while (position < tagStart) {
+                        checkCancelled(cancelled)
+                        val count = minOf(buffer.size.toLong(), tagStart - position).toInt()
+                        input.readFully(buffer, 0, count)
+                        val decrypted = cipher.update(buffer, 0, count)
+                        if (decrypted != null && decrypted.isNotEmpty()) stream.write(decrypted)
+                        position += count
+                        progress(((position - header.dataStart).toFloat() /
+                            (tagStart - header.dataStart).coerceAtLeast(1L)) * 0.7f)
+                    }
+                    val finalBytes = try {
+                        cipher.doFinal(tag)
+                    } catch (_: Exception) {
+                        error("تعذر التحقق من المفتاح أو سلامة الملف.")
+                    }
+                    if (finalBytes.isNotEmpty()) stream.write(finalBytes)
+                }
+            }
+            progress(0.75f)
+
+            // Stage 2: inflate (or copy if plain SQLite)
+            val prefix = ByteArray(16)
+            var prefixCount = 0
+            FileInputStream(compressed).use { input ->
+                while (prefixCount < prefix.size) {
+                    val count = input.read(prefix, prefixCount, prefix.size - prefixCount)
+                    if (count < 0) break
+                    prefixCount += count
+                }
+            }
+            if (prefixCount < 2) error("تعذر قراءة البيانات المفكوكة.")
+            val isZlib = prefix[0] == 0x78.toByte() &&
+                ((((prefix[0].toInt() and 0xff) shl 8) or (prefix[1].toInt() and 0xff)) % 31 == 0)
+            val isSqlite = prefixCount >= SQLITE_HEADER.size &&
+                prefix.copyOf(SQLITE_HEADER.size).contentEquals(SQLITE_HEADER)
+            if (!isZlib && !isSqlite) {
+                error("المفتاح غير صحيح أو الملف ليس نسخة WhatsApp مدعومة.")
+            }
+
+            var plainSize = 0L
+            val sqliteHeader = ByteArray(SQLITE_HEADER.size)
+            var sqliteHeaderCount = 0
+            val source: InputStream = if (isZlib) {
+                InflaterInputStream(FileInputStream(compressed))
+            } else {
+                FileInputStream(compressed)
+            }
             source.use { input ->
                 output.outputStream().buffered().use { stream ->
                     val buffer = ByteArray(64 * 1024)
                     while (true) {
                         checkCancelled(cancelled)
-                        val count = try {
-                            input.read(buffer)
-                        } catch (failure: Exception) {
-                            if (failure is IllegalStateException) throw failure
-                            error("تعذر التحقق من المفتاح أو سلامة الملف.")
-                        }
+                        val count = input.read(buffer)
                         if (count < 0) break
+                        if (count == 0) continue
                         if (sqliteHeaderCount < sqliteHeader.size) {
                             val take = minOf(count, sqliteHeader.size - sqliteHeaderCount)
                             System.arraycopy(buffer, 0, sqliteHeader, sqliteHeaderCount, take)
@@ -271,40 +277,20 @@ internal object BackupCrypto {
                         stream.write(buffer, 0, count)
                         plainSize += count
                         if (plainSize > MAX_PLAIN_BYTES) error("حجم قاعدة البيانات المفككة يتجاوز الحد الآمن.")
-                        progress((plainSize.toFloat() / (plainSize + 1_000_000L)).coerceIn(0f, 0.99f))
                     }
                 }
             }
+            if (sqliteHeaderCount < SQLITE_HEADER.size || !sqliteHeader.contentEquals(SQLITE_HEADER)) {
+                output.delete()
+                error("البيانات المفكوكة ليست قاعدة بيانات SQLite صالحة.")
+            }
+            progress(1f)
         } catch (failure: Exception) {
             output.delete()
             throw failure
+        } finally {
+            compressed.delete()
         }
-        // FIX: the old version wiped sqliteHeader in a finally block
-        // before this check, so the check could never pass.
-        if (sqliteHeaderCount < SQLITE_HEADER.size || !sqliteHeader.contentEquals(SQLITE_HEADER)) {
-            output.delete()
-            error("البيانات المفكوكة ليست قاعدة بيانات SQLite صالحة.")
-        }
-        progress(1f)
-    }
-
-    private class LimitedInputStream(
-        private val input: InputStream,
-        private var remaining: Long
-    ) : InputStream() {
-        override fun read(): Int {
-            if (remaining <= 0) return -1
-            val value = input.read()
-            if (value >= 0) remaining--
-            return value
-        }
-        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-            if (remaining <= 0) return -1
-            val count = input.read(buffer, offset, minOf(length.toLong(), remaining).toInt())
-            if (count > 0) remaining -= count
-            return count
-        }
-        override fun close() = input.close()
     }
 
     private fun checkCancelled(cancelled: () -> Boolean) {
