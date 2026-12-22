@@ -119,10 +119,17 @@ class MainActivity : Activity() {
             }
 
             val saved = mutableSetOf<String>()
+            val savedSelection = "${ContactsContract.Data.MIMETYPE}=? AND " +
+                "(${ContactsContract.RawContacts.ACCOUNT_TYPE} IS NULL OR " +
+                "${ContactsContract.RawContacts.ACCOUNT_TYPE}!=?)"
+            val savedArgs = arrayOf(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE,
+                "com.whatsapp"
+            )
             contentResolver.query(
-                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                ContactsContract.Data.CONTENT_URI,
                 arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
-                null, null, null
+                savedSelection, savedArgs, null
             )?.use { c ->
                 while (c.moveToNext()) {
                     saved.add(clean(c.getString(0) ?: continue))
